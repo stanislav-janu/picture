@@ -29,6 +29,8 @@ class Picture
 
 	private bool $sharpenAfterResize = true;
 
+	private ?FocusResolver $focusResolver = null;
+
 
 	public function __construct(
 		private readonly string $rootPath,
@@ -45,6 +47,33 @@ class Picture
 
 
 	/**
+	 * Resolver asked for the focus point of a file when resize() in Image::Cover mode gets none.
+	 */
+	public function setFocusResolver(?FocusResolver $resolver): void
+	{
+		$this->focusResolver = $resolver;
+	}
+
+
+	/**
+	 * Focus point applied to the cutout: only in Image::Cover mode, never the center
+	 * (the center gives the same image as no point).
+	 */
+	private function focusFor(string $file, int $flag, ?FocusPoint $focus, bool $resolveFocus): ?FocusPoint
+	{
+		if ($flag !== Image::Cover || !$resolveFocus) {
+			return null;
+		}
+
+		if (!$focus instanceof FocusPoint && $this->focusResolver instanceof FocusResolver) {
+			$focus = $this->focusResolver->resolve($file);
+		}
+
+		return !$focus instanceof FocusPoint || $focus->isCenter() ? null : $focus;
+	}
+
+
+	/**
 	 * @return array<string>
 	 */
 	private function settings(
@@ -53,6 +82,7 @@ class Picture
 		?int $width = null,
 		?int $height = null,
 		int $flag = Image::OrSmaller,
+		?FocusPoint $focus = null,
 	): array
 	{
 		$prefixes = [
@@ -65,7 +95,8 @@ class Picture
 
 		$md5 = md5($file);
 
-		$fileName = $prefixes[$flag] . '_' . $md5 . '.' . $extension;
+		$focusSuffix = $focus instanceof FocusPoint ? '_f' . $focus->x . '-' . $focus->y : '';
+		$fileName = $prefixes[$flag] . '_' . $md5 . $focusSuffix . '.' . $extension;
 		$dir = DIRECTORY_SEPARATOR . $width . 'x' . $height . DIRECTORY_SEPARATOR . Strings::substring($md5, 2, 1);
 		$fileUri = $dir . DIRECTORY_SEPARATOR . $fileName;
 
@@ -101,6 +132,9 @@ class Picture
 
 
 	/**
+	 * In Image::Cover mode the cutout keeps the focus point: the given one, or the one from the focus
+	 * resolver when none is given. $resolveFocus = false crops from the center whatever the point is.
+	 *
 	 * @throws PictureException
 	 * @param int<0, 15> $flag
 	 */
@@ -110,6 +144,8 @@ class Picture
 		?int $height = null,
 		int $flag = Image::OrSmaller,
 		?string $outputFormat = null,
+		?FocusPoint $focus = null,
+		bool $resolveFocus = true,
 	): string
 	{
 		$url = new Url($file);
@@ -132,7 +168,8 @@ class Picture
 			throw new PictureException('Extension ' . $extension . ' is not allowed.');
 		}
 
-		$settings = $this->settings($file, $extension, $width, $height, $flag);
+		$focus = $this->focusFor($file, $flag, $focus, $resolveFocus);
+		$settings = $this->settings($file, $extension, $width, $height, $flag, $focus);
 
 		if (!file_exists($settings['file'])) {
 			$isUrl = false;
@@ -168,9 +205,8 @@ class Picture
 				if ($isUrl) {
 					FileSystem::copy($file, $settings['file']);
 					return $settings['fileUri'];
-				} else {
-					return $file;
 				}
+				return $file;
 			}
 
 			self::canResize($ow, $oh, $width, $height, true);
@@ -181,7 +217,12 @@ class Picture
 
 			try {
 				$image = Image::fromFile($mainFile);
-				$image->resize($width, $height, $flag);
+				if ($focus instanceof FocusPoint) {
+					$image->resize($width, $height, Image::OrBigger);
+					$image->crop($focus->x . '%', $focus->y . '%', (int) $width, (int) $height);
+				} else {
+					$image->resize($width, $height, $flag);
+				}
 
 				if ($this->sharpenAfterResize) {
 					$image->sharpen();
@@ -300,7 +341,8 @@ class Picture
 			return false;
 		}
 
-		$imi = (int) ini_get('memory_limit');
+		// bytes, '2G' and '512M' included
+		$imi = ini_parse_quantity(ini_get('memory_limit'));
 
 		if ($imi === -1) {
 			return true;
@@ -314,7 +356,7 @@ class Picture
 			return false;
 		}
 
-		$memory_limit = 1024 * 1024 * ($imi - self::MemoryReserve);
+		$memory_limit = $imi - 1024 * 1024 * self::MemoryReserve;
 		$constant = 3 * 1.8;
 
 		if ($nw !== null) {
@@ -342,6 +384,8 @@ class Picture
 		?int $height = null,
 		int $flag = Image::OrSmaller,
 		?string $outputFormat = null,
+		?FocusPoint $focus = null,
+		bool $resolveFocus = true,
 	): bool
 	{
 		$url = new Url($file);
@@ -355,7 +399,8 @@ class Picture
 		}
 		$extension = Strings::lower($extension);
 		if (Strings::length($extension) > 1) {
-			return file_exists($this->settings($file, $extension, $width, $height, $flag)['file']);
+			$focus = $this->focusFor($file, $flag, $focus, $resolveFocus);
+			return file_exists($this->settings($file, $extension, $width, $height, $flag, $focus)['file']);
 		}
 
 		return false;
